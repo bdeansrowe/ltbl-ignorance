@@ -24,6 +24,7 @@ web-sys = { version = "0.3", features = [
     "GpuTextureFormat",
 ] }
 js-sys = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 console_log = { version = "1", features = ["color"] }
 console_error_panic_hook = "0.1"

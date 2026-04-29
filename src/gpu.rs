@@ -1,15 +1,61 @@
 use anyhow::{anyhow, Result};
 use std::rc::Rc;
 use wgpu::*;
+use wgpu::util::DeviceExt;
 use winit::{dpi::PhysicalSize, window::Window};
 
+// Must match the Camera struct layout in raygen.wgsl / debug.wgsl (80 bytes, align 16).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    origin:     [f32; 3],
+    pad0:       f32,
+    lower_left: [f32; 3],
+    pad1:       f32,
+    horizontal: [f32; 3],
+    pad2:       f32,
+    vertical:   [f32; 3],
+    pad3:       f32,
+    img_width:  u32,
+    img_height: u32,
+    pad4:       [u32; 2],
+}
+
+impl CameraUniform {
+    fn new(width: u32, height: u32) -> Self {
+        let aspect = width as f32 / height as f32;
+        let vh = 2.0 * (30.0_f32.to_radians()).tan(); // 60° vertical FOV
+        let vw = aspect * vh;
+
+        let origin = [0.0_f32, 0.0, 0.0];
+        // Screen-space Y: gid.y=0 is top → vertical points down in camera space.
+        let lower_left = [origin[0] - vw / 2.0, origin[1] + vh / 2.0, origin[2] - 1.0];
+        let horizontal = [vw, 0.0, 0.0];
+        let vertical   = [0.0, -vh, 0.0];
+
+        Self {
+            origin, pad0: 0.0,
+            lower_left, pad1: 0.0,
+            horizontal, pad2: 0.0,
+            vertical, pad3: 0.0,
+            img_width: width, img_height: height, pad4: [0, 0],
+        }
+    }
+}
+
 pub struct GpuState {
-    surface: Surface<'static>,
-    device: Device,
-    queue: Queue,
-    config: SurfaceConfiguration,
-    pub size: PhysicalSize<u32>,
-    render_pipeline: RenderPipeline,
+    surface:         Surface<'static>,
+    device:          Device,
+    queue:           Queue,
+    config:          SurfaceConfiguration,
+    pub size:        PhysicalSize<u32>,
+
+    camera_buffer:   Buffer,
+    ray_buffer:      Buffer,
+    raygen_pipeline: ComputePipeline,
+    raygen_bg:       BindGroup,
+    debug_pipeline:  RenderPipeline,
+    debug_bg:        BindGroup,
 }
 
 impl GpuState {
@@ -17,31 +63,21 @@ impl GpuState {
         let size = {
             #[cfg(target_arch = "wasm32")]
             {
-                use winit::dpi::PhysicalSize;
-                let canvas = web_sys::window()
-                    .unwrap()
-                    .document()
-                    .unwrap()
-                    .get_element_by_id("canvas")
-                    .unwrap();
-                let canvas: web_sys::HtmlCanvasElement = wasm_bindgen::JsCast::dyn_into(canvas).unwrap();
-
+                let canvas = web_sys::window().unwrap().document().unwrap()
+                    .get_element_by_id("canvas").unwrap();
+                let canvas: web_sys::HtmlCanvasElement =
+                    wasm_bindgen::JsCast::dyn_into(canvas).unwrap();
                 PhysicalSize::new(canvas.width(), canvas.height())
             }
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                window.inner_size()
-            }
+            { window.inner_size() }
         };
 
-        // SAFETY: We ensure window outlives the surface in the event loop.
         let instance = Instance::new(&InstanceDescriptor {
             backends: Backends::BROWSER_WEBGPU,
             ..Default::default()
         });
-
         let surface = instance.create_surface(window)?;
-
         let adapter = instance
             .request_adapter(&RequestAdapterOptions {
                 power_preference: PowerPreference::HighPerformance,
@@ -49,27 +85,22 @@ impl GpuState {
                 force_fallback_adapter: false,
             })
             .await
-            .map_err(|e| anyhow!("No adapter found: {:?}", e))?;
+            .map_err(|e| anyhow!("No adapter: {:?}", e))?;
 
         let (device, queue) = adapter
-            .request_device(
-                &DeviceDescriptor {
-                    label: Some("Main Device"),
-                    required_features: Features::empty(),
-                    required_limits: Limits::default(),
-                    experimental_features: ExperimentalFeatures::default(),
-                    memory_hints: Default::default(),
-                    trace: Trace::Off,
-                },
-            )
+            .request_device(&DeviceDescriptor {
+                label: Some("Main Device"),
+                required_features: Features::empty(),
+                required_limits: Limits::default(),
+                experimental_features: ExperimentalFeatures::default(),
+                memory_hints: Default::default(),
+                trace: Trace::Off,
+            })
             .await?;
 
         let surface_caps = surface.get_capabilities(&adapter);
-        let surface_format = surface_caps
-            .formats
-            .iter()
-            .find(|f| f.is_srgb())
-            .copied()
+        let surface_format = surface_caps.formats.iter()
+            .find(|f| f.is_srgb()).copied()
             .unwrap_or(surface_caps.formats[0]);
 
         let config = SurfaceConfiguration {
@@ -84,31 +115,128 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let render_pipeline = Self::create_pipeline(&device, &config);
+        let camera_buffer = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("Camera"),
+            contents: bytemuck::bytes_of(&CameraUniform::new(size.width, size.height)),
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        });
+
+        let ray_buffer    = Self::make_ray_buffer(&device, size.width, size.height);
+        let raygen_pipeline = Self::create_raygen_pipeline(&device);
+        let raygen_bg     = Self::make_raygen_bg(&device, &raygen_pipeline, &camera_buffer, &ray_buffer);
+        let debug_pipeline  = Self::create_debug_pipeline(&device, &config);
+        let debug_bg      = Self::make_debug_bg(&device, &debug_pipeline, &camera_buffer, &ray_buffer);
+
+        log::info!("Ray gen pipeline ready — {}×{} rays, 60° FOV", size.width, size.height);
 
         Ok(Self {
-            surface,
-            device,
-            queue,
-            config,
-            size,
-            render_pipeline,
+            surface, device, queue, config, size,
+            camera_buffer, ray_buffer,
+            raygen_pipeline, raygen_bg,
+            debug_pipeline, debug_bg,
         })
     }
 
-    fn create_pipeline(device: &Device, config: &SurfaceConfiguration) -> RenderPipeline {
-        // Inline WGSL shader — replace with your own
-        let shader = device.create_shader_module(include_wgsl!("shader.wgsl"));
+    fn make_ray_buffer(device: &Device, width: u32, height: u32) -> Buffer {
+        device.create_buffer(&BufferDescriptor {
+            label: Some("Ray Buffer"),
+            size: (width * height) as u64 * 32, // Ray = 2× vec3<f32> + pad = 32 bytes
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
 
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Pipeline Layout"),
-            bind_group_layouts: &[],
+    fn create_raygen_pipeline(device: &Device) -> ComputePipeline {
+        let shader = device.create_shader_module(include_wgsl!("raygen.wgsl"));
+        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Raygen BGL"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::COMPUTE,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Raygen Layout"),
+            bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
+        device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("Raygen Pipeline"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
 
+    fn make_raygen_bg(
+        device: &Device, pipeline: &ComputePipeline,
+        cam_buf: &Buffer, ray_buf: &Buffer,
+    ) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Raygen BG"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: ray_buf.as_entire_binding() },
+            ],
+        })
+    }
+
+    fn create_debug_pipeline(device: &Device, config: &SurfaceConfiguration) -> RenderPipeline {
+        let shader = device.create_shader_module(include_wgsl!("debug.wgsl"));
+        let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Debug BGL"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Debug Layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
         device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Render Pipeline"),
-            layout: Some(&pipeline_layout),
+            label: Some("Debug Pipeline"),
+            layout: Some(&layout),
             vertex: VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
@@ -133,12 +261,38 @@ impl GpuState {
         })
     }
 
+    fn make_debug_bg(
+        device: &Device, pipeline: &RenderPipeline,
+        cam_buf: &Buffer, ray_buf: &Buffer,
+    ) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Debug BG"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: ray_buf.as_entire_binding() },
+            ],
+        })
+    }
+
     pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
         if new_size.width > 0 && new_size.height > 0 {
             self.size = new_size;
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
+
+            self.queue.write_buffer(
+                &self.camera_buffer, 0,
+                bytemuck::bytes_of(&CameraUniform::new(new_size.width, new_size.height)),
+            );
+            self.ray_buffer = Self::make_ray_buffer(&self.device, new_size.width, new_size.height);
+            self.raygen_bg = Self::make_raygen_bg(
+                &self.device, &self.raygen_pipeline, &self.camera_buffer, &self.ray_buffer,
+            );
+            self.debug_bg = Self::make_debug_bg(
+                &self.device, &self.debug_pipeline, &self.camera_buffer, &self.ray_buffer,
+            );
         }
     }
 
@@ -148,28 +302,36 @@ impl GpuState {
 
     pub fn render(&mut self) -> Result<(), SurfaceError> {
         let output = self.surface.get_current_texture()?;
-        let view = output.texture.create_view(&TextureViewDescriptor::default());
+        let view   = output.texture.create_view(&TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("Frame Encoder"),
+        });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("Render Encoder"),
+        // Pass 1: compute — generate rays into storage buffer.
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("Raygen"),
+                timestamp_writes: None,
             });
+            pass.set_pipeline(&self.raygen_pipeline);
+            pass.set_bind_group(0, &self.raygen_bg, &[]);
+            pass.dispatch_workgroups(
+                (self.size.width  + 7) / 8,
+                (self.size.height + 7) / 8,
+                1,
+            );
+        }
 
+        // Pass 2: render — read ray directions, display as RGB gradient.
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Render Pass"),
+                label: Some("Debug"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: Operations {
-                        load: LoadOp::Clear(Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.1,
-                            a: 1.0,
-                        }),
+                        load: LoadOp::Clear(Color::BLACK),
                         store: StoreOp::Store,
                     },
                 })],
@@ -177,14 +339,13 @@ impl GpuState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-
-            pass.set_pipeline(&self.render_pipeline);
-            pass.draw(0..3, 0..1); // Draw a triangle (defined in shader)
+            pass.set_pipeline(&self.debug_pipeline);
+            pass.set_bind_group(0, &self.debug_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
-
         Ok(())
     }
 }
