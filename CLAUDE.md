@@ -8,12 +8,12 @@ The project is called "ltbl" (Let There Be Light).
 
 ## Current Technical State
 
-- Working Rust/WASM/WebGPU scaffold that renders a single RGB triangle in the browser
-- Built with: Rust, wgpu 27, winit 0.30, wasm-bindgen, wasm-pack
-- Two-pass render architecture: compute pass → HDR storage texture, then tonemap blit to canvas
-- Served locally via a simple HTTP server — port TBD, confirm with developer before first serve command
+- Wavefront ray tracer rendering a normal-shaded sphere against a sky gradient
+- Built with: Rust, wgpu 27, winit 0.30, wasm-bindgen, wasm-pack, bytemuck
+- Three-pass architecture per frame: raygen compute → intersect compute → present render
+- Served locally via basic-http-server — port 9002
 - Development environment: Vivaldi (Chromium 144) on ARM64 Mac M2
-- Project structure: ltbl/ with src/ (lib.rs, app.rs, gpu.rs, shader.wgsl) and web/ (index.html, pkg/)
+- Project structure: ltbl/ with src/ (lib.rs, app.rs, gpu.rs, raygen.wgsl, intersect.wgsl, debug.wgsl) and web/ (index.html, pkg/)
 
 ## Planned Architecture
 
@@ -56,8 +56,8 @@ Browser: Vivaldi at http://localhost:PORT — confirm port with developer before
 
 1. ~~Install Claude Code~~ ✓
 2. ~~Create CLAUDE.md~~ ✓ (this file)
-3. Ray generation kernel — pinhole camera, rays into storage buffer, no intersection yet
-4. Analytic sphere intersection — shade by normal, first ray-traced output
+3. ~~Ray generation kernel — pinhole camera, rays into storage buffer, no intersection yet~~ ✓
+4. ~~Analytic sphere intersection — shade by normal, first ray-traced output~~ ✓
 5. BVH scaffold — TLAS/BLAS with trivial scene
 6. Material system — diffuse first, then specular, then glass BSDF
 7. Full wavefront pipeline

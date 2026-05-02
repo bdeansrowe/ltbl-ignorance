@@ -1,8 +1,4 @@
-// Debug pass: reads ray directions from the storage buffer and maps them to RGB.
-// direction * 0.5 + 0.5 puts [-1,1] into [0,1]:
-//   center pixel → (0.5, 0.5, ~0) yellowish
-//   left/right edges → low/high red
-//   top/bottom edges → high/low green (screen-space Y convention)
+// Present pass: blits the pre-shaded color_buffer to the canvas.
 
 struct Camera {
     origin:     vec3<f32>,
@@ -18,15 +14,8 @@ struct Camera {
     pad4:       vec2<u32>,
 }
 
-struct Ray {
-    origin:    vec3<f32>,
-    pad0:      f32,
-    direction: vec3<f32>,
-    pad1:      f32,
-}
-
-@group(0) @binding(0) var<uniform>       cam:  Camera;
-@group(0) @binding(1) var<storage, read> rays: array<Ray>;
+@group(0) @binding(0) var<uniform>       cam:    Camera;
+@group(0) @binding(1) var<storage, read> colors: array<vec4<f32>>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -40,8 +29,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let px  = u32(frag_pos.x);
-    let py  = u32(frag_pos.y);
-    let dir = rays[py * cam.img_width + px].direction;
-    return vec4<f32>(dir * 0.5 + 0.5, 1.0);
+    let px = u32(frag_pos.x);
+    let py = u32(frag_pos.y);
+    return colors[py * cam.img_width + px];
 }
