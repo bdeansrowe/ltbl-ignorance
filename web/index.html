@@ -3,22 +3,56 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>wgpu + WASM</title>
+  <title>ltbl: IGNORANCE</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #0d0d0d; display: flex; justify-content: center; align-items: center; height: 100vh; }
+    #hud-wrapper { position: relative; width: 800px; height: 600px; flex-shrink: 0; }
     canvas { display: block; width: 800px; height: 600px; }
+    #hud {
+      position: absolute; top: 8px; left: 8px;
+      pointer-events: none;
+      font-family: monospace; font-size: 13px; line-height: 1.5;
+      color: #e0e0e0;
+      background: rgba(0, 0, 0, 0.55);
+      padding: 3px 8px; border-radius: 4px;
+    }
   </style>
 </head>
 <body>
-  <!-- wgpu/winit will attach to this canvas -->
-  <canvas id="canvas" width="800" height="600"></canvas>
+  <div id="hud-wrapper">
+    <!-- wgpu/winit will attach to this canvas -->
+    <canvas id="canvas" width="800" height="600"></canvas>
+    <div id="hud">— fps  ·  — Mrays/s</div>
+  </div>
 
+  <!-- Stats HUD: plain script runs synchronously, independent of the WASM event loop. -->
+  <script>
+    const hud    = document.getElementById('hud');
+    const canvas = document.getElementById('canvas');
+    let frames = 0, last = performance.now();
+
+    function tick(now) {
+      frames++;
+      const dt = (now - last) / 1000;
+      if (dt >= 1.0) {
+        const fps   = frames / dt;
+        // Primary rays only (1 per pixel). Update when multi-sample/bounce are added.
+        const mrays = (canvas.width * canvas.height * fps / 1e6).toFixed(2);
+        hud.textContent = `${fps.toFixed(1)} fps  ·  ${mrays} Mrays/s`;
+        frames = 0;
+        last   = now;
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+
+  <!-- WASM init: winit's run_app() throws to escape the JS call stack, so
+       init() must not be awaited — code after an await here would never run. -->
   <script type="module">
-    // wasm-pack outputs to ./pkg by default (see build script)
     import init from './pkg/wgpu_wasm_project.js';
-    await init();
-    // lib.rs #[wasm_bindgen(start)] is called automatically after init()
+    init().catch(() => {}); // fire-and-forget; winit throw is expected
   </script>
 </body>
 </html>
